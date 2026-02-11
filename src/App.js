@@ -20,8 +20,44 @@ export default function App() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [gisReady, setGisReady] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [categoryFilter, setCategoryFilter] = useState('primary');
+  const [nextPageToken, setNextPageToken] = useState(null);
+  const [hasMore, setHasMore] = useState(true);
+  const [groupBy, setGroupBy] = useState('thread'); // 'thread' or 'sender'
 
   const refreshTimerRef = useRef(null);
+  const lastFetchTimeRef = useRef(0);
+  const fetchInProgressRef = useRef(false);
+  const FETCH_COOLDOWN = 2000; // 2 seconds minimum between fetches
+
+  // Load token from localStorage on mount
+  useEffect(() => {
+    const savedToken = localStorage.getItem('gmail_token');
+    if (savedToken) {
+      try {
+        const parsedToken = JSON.parse(savedToken);
+        // Check if token is still valid (not expired)
+        if (parsedToken.expires_at > Date.now()) {
+          setToken(parsedToken);
+          setView(VIEW.THREADS);
+        } else {
+          // Token expired, remove it
+          localStorage.removeItem('gmail_token');
+        }
+      } catch (err) {
+        console.error('Failed to parse saved token:', err);
+        localStorage.removeItem('gmail_token');
+      }
+    }
+  }, []);
+
+  // Save token to localStorage whenever it changes
+  useEffect(() => {
+    if (token?.access_token) {
+      localStorage.setItem('gmail_token', JSON.stringify(token));
+    }
+  }, [token]);
 
   // Wait for the GIS script to load, then initialize
   useEffect(() => {
@@ -90,18 +126,58 @@ export default function App() {
   }, []);
 
   // Fetch threads when authenticated
-  const fetchThreads = useCallback(async () => {
+  const fetchThreads = useCallback(async (append = false) => {
     if (!token?.access_token) return;
+
+    // Prevent overlapping fetches
+    if (fetchInProgressRef.current) {
+      console.log('Fetch already in progress, skipping');
+      return;
+    }
+
+    // Prevent rapid successive fetches (rate limiting)
+    const now = Date.now();
+    if (!append && now - lastFetchTimeRef.current < FETCH_COOLDOWN) {
+      console.log('Fetch cooldown active, skipping fetch');
+      return;
+    }
+    lastFetchTimeRef.current = now;
+    fetchInProgressRef.current = true;
 
     setLoading(true);
     try {
-      const res = await listThreads(token.access_token, { maxResults: 30 });
+      // Build query based on search and category
+      let query = searchQuery;
+      
+      // Add category filter to query
+      if (categoryFilter === 'starred') {
+        query = query ? `${query} is:starred` : 'is:starred';
+      } else if (categoryFilter === 'primary') {
+        query = query ? `${query} category:primary` : 'category:primary';
+      } else if (categoryFilter === 'promotions') {
+        query = query ? `${query} category:promotions` : 'category:promotions';
+      } else if (categoryFilter === 'social') {
+        query = query ? `${query} category:social` : 'category:social';
+      } else if (categoryFilter === 'updates') {
+        query = query ? `${query} category:updates` : 'category:updates';
+      }
+
+      const res = await listThreads(token.access_token, { 
+        maxResults: 100,
+        pageToken: append ? nextPageToken : null,
+        q: query || undefined
+      });
 
       if (!res.threads?.length) {
-        setThreads([]);
+        if (!append) setThreads([]);
+        setHasMore(false);
         setLoading(false);
         return;
       }
+
+      // Update pagination state
+      setNextPageToken(res.nextPageToken || null);
+      setHasMore(!!res.nextPageToken);
 
       // Fetch full thread details in parallel (batch of 10)
       const threadIds = res.threads.map((t) => t.id);
@@ -118,23 +194,45 @@ export default function App() {
 
       // Sort by date descending
       allFormatted.sort((a, b) => b.date - a.date);
-      setThreads(allFormatted);
+      
+      // Append or replace threads
+      if (append) {
+        setThreads((prev) => [...prev, ...allFormatted]);
+      } else {
+        setThreads(allFormatted);
+      }
     } catch (err) {
       if (err.message === 'TOKEN_EXPIRED') {
         handleTokenExpired();
+      } else if (err.message.includes('rateLimitExceeded') || err.message.includes('Quota exceeded')) {
+        setError('Rate limit exceeded. Please wait a moment before refreshing.');
+        // Add extra cooldown for rate limit errors
+        lastFetchTimeRef.current = Date.now() + 30000; // 30 second cooldown
       } else {
         setError('Failed to load threads: ' + err.message);
       }
     } finally {
       setLoading(false);
+      fetchInProgressRef.current = false;
     }
-  }, [token?.access_token, handleTokenExpired]);
+  }, [token?.access_token, handleTokenExpired, searchQuery, categoryFilter, nextPageToken]);
+
+  // Load more threads
+  const loadMoreThreads = useCallback(() => {
+    if (!loading && hasMore && nextPageToken) {
+      fetchThreads(true);
+    }
+  }, [loading, hasMore, nextPageToken, fetchThreads]);
 
   useEffect(() => {
     if (view === VIEW.THREADS && token?.access_token) {
-      fetchThreads();
+      // Reset pagination when search or category changes
+      setNextPageToken(null);
+      setHasMore(true);
+      fetchThreads(false);
     }
-  }, [view, token?.access_token, fetchThreads]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view, token?.access_token, searchQuery, categoryFilter]);
 
   const handleSignIn = () => {
     if (!gisReady) {
@@ -150,6 +248,7 @@ export default function App() {
     if (token?.access_token) {
       revokeToken(token.access_token);
     }
+    localStorage.removeItem('gmail_token');
     setToken(null);
     setThreads([]);
     setCurrentThread(null);
@@ -217,6 +316,65 @@ export default function App() {
     alert('Compose feature coming soon');
   };
 
+  // Group threads by sender
+  const groupThreadsBySender = useCallback((threadList) => {
+    const senderMap = new Map();
+    
+    threadList.forEach((thread) => {
+      // Get the sender email from the first message (usually the one who started the thread)
+      const senderEmail = thread.participants?.[0] || thread.senderEmail || 'unknown';
+      
+      if (!senderMap.has(senderEmail)) {
+        senderMap.set(senderEmail, {
+          id: `sender-${senderEmail}`,
+          senderEmail: senderEmail,
+          subject: thread.participants?.[0] || senderEmail,
+          participants: [senderEmail],
+          messages: [],
+          snippet: '',
+          date: thread.date,
+          hasUnread: false,
+          isSenderGroup: true, // Flag to identify sender-grouped threads
+          originalThreadIds: []
+        });
+      }
+      
+      const senderGroup = senderMap.get(senderEmail);
+      
+      // Add all messages from this thread to the sender group
+      if (thread.messages) {
+        senderGroup.messages.push(...thread.messages);
+      }
+      
+      // Track original thread IDs
+      senderGroup.originalThreadIds.push(thread.id);
+      
+      // Update snippet to most recent message
+      if (thread.date > senderGroup.date) {
+        senderGroup.date = thread.date;
+        senderGroup.snippet = thread.snippet;
+      }
+      
+      // Update unread status
+      if (thread.hasUnread) {
+        senderGroup.hasUnread = true;
+      }
+    });
+    
+    // Convert map to array and sort by date
+    const grouped = Array.from(senderMap.values());
+    grouped.forEach(group => {
+      // Sort messages within each group by date
+      group.messages.sort((a, b) => (a.date || 0) - (b.date || 0));
+    });
+    grouped.sort((a, b) => b.date - a.date);
+    
+    return grouped;
+  }, []);
+
+  // Get display threads based on groupBy mode
+  const displayThreads = groupBy === 'sender' ? groupThreadsBySender(threads) : threads;
+
   return (
     <>
       {error && (
@@ -231,12 +389,21 @@ export default function App() {
 
       {view === VIEW.THREADS && (
         <ThreadList
-          threads={threads}
+          threads={displayThreads}
           onOpenThread={handleOpenThread}
           onCompose={handleCompose}
           onSignOut={handleSignOut}
+          onRefresh={() => fetchThreads(false)}
+          onLoadMore={loadMoreThreads}
           userEmail={token?.email}
           loading={loading}
+          hasMore={hasMore}
+          searchQuery={searchQuery}
+          onSearchChange={setSearchQuery}
+          categoryFilter={categoryFilter}
+          onCategoryChange={setCategoryFilter}
+          groupBy={groupBy}
+          onGroupByChange={setGroupBy}
         />
       )}
 
@@ -244,6 +411,7 @@ export default function App() {
         <ChatView
           thread={currentThread}
           userEmail={token?.email}
+          accessToken={token?.access_token}
           onBack={handleBack}
           onSend={handleSendReply}
         />
